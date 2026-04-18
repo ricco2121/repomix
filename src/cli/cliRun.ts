@@ -125,6 +125,10 @@ export const run = async () => {
         'Show entire repository tree in the Directory Structure section, even when using --include patterns',
       )
       .option(
+        '--show-file-offsets',
+        'Annotate each file in the directory structure with its line range in the output (e.g., [lines 42–78])',
+      )
+      .option(
         '--no-git-sort-by-changes',
         "Don't sort files by git change frequency (default: most changed files first)",
       )

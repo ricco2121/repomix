@@ -55,7 +55,7 @@ const addPathToTree = (root: TreeNode, path: string, isDirectory: boolean): void
   }
 };
 
-const sortTreeNodes = (node: TreeNode) => {
+export const sortTreeNodes = (node: TreeNode) => {
   node.children.sort((a, b) => {
     if (a.isDirectory === b.isDirectory) {
       return a.name.localeCompare(b.name);
@@ -150,7 +150,7 @@ export interface FilesByRoot {
  * contamination, which would require additional complexity. For most use cases,
  * empty directories are less important in multi-root scenarios.
  */
-const generateMultiRootSections = (
+export const generateMultiRootSections = (
   filesByRoot: FilesByRoot[],
   treeToStringFn: (tree: TreeNode, prefix: string) => string,
 ): string => {
