@@ -185,6 +185,9 @@ export const searchFiles = async (
     const filePaths = await globby(includePatterns, {
       ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
       onlyFiles: true,
+      // Limit traversal depth at the globby level to avoid scanning the full tree.
+      // Undefined leaves the default (unlimited).
+      ...(config.input.maxDepth !== undefined && { deep: config.input.maxDepth }),
     }).catch((error: unknown) => {
       // Handle EPERM errors specifically
       const code = (error as NodeJS.ErrnoException | { code?: string })?.code;
@@ -208,6 +211,8 @@ export const searchFiles = async (
       const directories = await globby(includePatterns, {
         ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
         onlyDirectories: true,
+        // Apply the same depth limit so empty-directory results stay consistent with file results.
+        ...(config.input.maxDepth !== undefined && { deep: config.input.maxDepth }),
       });
 
       const emptyDirElapsedTime = Date.now() - emptyDirStartTime;

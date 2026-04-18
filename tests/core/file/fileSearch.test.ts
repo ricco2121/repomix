@@ -910,6 +910,55 @@ node_modules
     });
   });
 
+  describe('maxDepth filter', () => {
+    test('should not pass deep option to globby when maxDepth is not set', async () => {
+      const mockConfig = createMockConfig();
+      vi.mocked(globby).mockResolvedValue(['root.ts', 'src/a.ts', 'src/nested/b.ts']);
+
+      await searchFiles('/mock/root', mockConfig);
+
+      const globbyOptions = vi.mocked(globby).mock.calls[0][1] as Record<string, unknown>;
+      expect(globbyOptions.deep).toBeUndefined();
+    });
+
+    test('should pass deep option to globby when maxDepth is set', async () => {
+      const mockConfig = createMockConfig({ input: { maxDepth: 2 } });
+      // Mock returns only what globby would return at depth 2
+      vi.mocked(globby).mockResolvedValue(['root.ts', 'src/a.ts']);
+
+      const result = await searchFiles('/mock/root', mockConfig);
+
+      const globbyOptions = vi.mocked(globby).mock.calls[0][1] as Record<string, unknown>;
+      expect(globbyOptions.deep).toBe(2);
+      expect(result.filePaths).toContain('root.ts');
+      expect(result.filePaths).toContain('src/a.ts');
+    });
+
+    test('should apply same deep option to empty-directory search', async () => {
+      const mockConfig = createMockConfig({
+        input: { maxDepth: 2 },
+        output: { includeEmptyDirectories: true },
+      });
+
+      vi.mocked(globby).mockImplementation(async (_: unknown, options: unknown) => {
+        if ((options as Record<string, unknown>)?.onlyDirectories) {
+          return ['src'];
+        }
+        return ['root.ts', 'src/a.ts'];
+      });
+      vi.mocked(fs.readdir).mockResolvedValue([]);
+
+      await searchFiles('/mock/root', mockConfig);
+
+      const calls = vi.mocked(globby).mock.calls;
+      // Both file and directory calls should have deep: 2
+      for (const call of calls) {
+        const opts = call[1] as Record<string, unknown>;
+        expect(opts.deep).toBe(2);
+      }
+    });
+  });
+
   describe('createBaseGlobbyOptions consistency', () => {
     test('should use consistent base options across all globby calls', async () => {
       const mockConfig = createMockConfig({
