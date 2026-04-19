@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as v from 'valibot';
 import { loadFileConfig, mergeConfigs } from '../../config/configLoad.js';
@@ -43,8 +44,32 @@ export const runDefaultAction = async (
   });
   logger.trace('Loaded file config:', fileConfig);
 
+  // Load include patterns from file if --include-from-file was specified.
+  // Resolved asynchronously here so buildCliConfig (synchronous) can stay pure.
+  let includeFromFilePatterns: string[] = [];
+  if (cliOptions.includeFromFile) {
+    const filePath = path.resolve(cwd, cliOptions.includeFromFile);
+    let fileContent: string;
+    try {
+      fileContent = await fs.readFile(filePath, 'utf8');
+    } catch {
+      throw new RepomixError(`Could not read include patterns file: ${filePath}`);
+    }
+    includeFromFilePatterns = fileContent
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith('#'));
+    logger.debug(`[include-from-file] Loaded ${includeFromFilePatterns.length} pattern(s) from ${filePath}`);
+  }
+
   // Parse the CLI options into a config
   const cliConfig: RepomixConfigCli = buildCliConfig(cliOptions);
+
+  // Merge file patterns directly into cliConfig.include as an array — avoids the
+  // lossy comma-join round-trip that would break patterns containing literal commas.
+  if (includeFromFilePatterns.length > 0) {
+    cliConfig.include = [...(cliConfig.include ?? []), ...includeFromFilePatterns];
+  }
   logger.trace('CLI config:', cliConfig);
 
   // Merge default, file, and CLI configs
