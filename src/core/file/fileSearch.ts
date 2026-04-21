@@ -1,7 +1,7 @@
 import type { Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { type Options as GlobbyOptions, globby } from 'globby';
+import type { globby as GlobbyFn, Options as GlobbyOptions } from 'globby';
 import type { RepomixConfigMerged } from '../../config/configSchema.js';
 import { defaultIgnoreList } from '../../config/defaultIgnore.js';
 import { RepomixError } from '../../shared/errorHandle.js';
@@ -9,6 +9,19 @@ import { logger } from '../../shared/logger.js';
 import { sortPaths } from './filePathSort.js';
 
 import { checkDirectoryPermissions, PermissionError } from './permissionCheck.js';
+
+// Lazy-load `globby` (pulls in `fast-glob`, ~190ms cold load on the measured
+// critical path). Deferring the import defers that CPU cost off the module-load
+// phase so the pack pipeline can start sooner, overlapping globby's evaluation
+// with other async startup work (e.g. git subprocess spawns). The cached
+// promise ensures subsequent calls reuse the same module.
+let globbyPromise: Promise<typeof GlobbyFn> | null = null;
+const loadGlobby = (): Promise<typeof GlobbyFn> => {
+  if (globbyPromise === null) {
+    globbyPromise = import('globby').then((m) => m.globby);
+  }
+  return globbyPromise;
+};
 
 export interface FileSearchResult {
   filePaths: string[];
@@ -18,24 +31,27 @@ export interface FileSearchResult {
 // No per-directory ignore-pattern check is needed here. The `directories` array
 // comes from globby with the same `ignore` patterns (e.g. `dist/**`), which
 // excludes both the directory contents AND the directory entry itself.
+//
+// `readdir` calls are issued in parallel so the kernel can overlap the per-entry
+// directory lookups instead of serializing them behind `await`. Each call is
+// independent and holds an FD only for the duration of the syscall, so even
+// several hundred concurrent probes stay well within the process FD limit.
 const findEmptyDirectories = async (rootDir: string, directories: string[]): Promise<string[]> => {
-  const emptyDirs: string[] = [];
-
-  for (const dir of directories) {
-    const fullPath = path.join(rootDir, dir);
-    try {
-      const entries = await fs.readdir(fullPath);
-      const hasVisibleContents = entries.some((entry) => !entry.startsWith('.'));
-
-      if (!hasVisibleContents) {
-        emptyDirs.push(dir);
+  const results = await Promise.all(
+    directories.map(async (dir) => {
+      const fullPath = path.join(rootDir, dir);
+      try {
+        const entries = await fs.readdir(fullPath);
+        const hasVisibleContents = entries.some((entry) => !entry.startsWith('.'));
+        return hasVisibleContents ? null : dir;
+      } catch (error) {
+        logger.debug(`Error checking directory ${dir}:`, error);
+        return null;
       }
-    } catch (error) {
-      logger.debug(`Error checking directory ${dir}:`, error);
-    }
-  }
+    }),
+  );
 
-  return emptyDirs;
+  return results.filter((dir): dir is string => dir !== null);
 };
 
 // Check if a path is a git worktree reference file
@@ -91,6 +107,12 @@ export const searchFiles = async (
   config: RepomixConfigMerged,
   explicitFiles?: string[],
 ): Promise<FileSearchResult> => {
+  // Pre-warm the globby dynamic import so its module-compile overlaps with the
+  // stat / permission / ignore-context awaits below, instead of running only at
+  // the `await loadGlobby()` call site later. `loadGlobby` caches its promise,
+  // so any rejection is re-thrown from the later await inside the outer try.
+  loadGlobby().catch(() => {});
+
   // Check if the path exists and get its type
   let pathStats: Stats;
   try {
@@ -182,11 +204,43 @@ export const searchFiles = async (
     logger.debug('[globby] Starting file search...');
     const globbyStartTime = Date.now();
 
-    const filePaths = await globby(includePatterns, {
-      ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
-      onlyFiles: true,
-    }).catch((error: unknown) => {
-      // Handle EPERM errors specifically
+    const globby = await loadGlobby();
+    const baseGlobbyOptions = createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns);
+    const collectDirectories = config.output.includeEmptyDirectories === true;
+
+    // When empty-directory tracking is on, fold the files-and-directories query
+    // into a single globby scan: `objectMode` gives us each `Dirent` so we can
+    // partition by type without a second tree walk + micromatch pass. The
+    // `isFile()` / `isDirectory()` predicates produce the same file and
+    // directory sets that the previous `onlyFiles: true` and
+    // `onlyDirectories: true` scans did. Entries for which both predicates
+    // return false (symlinks under `followSymbolicLinks: false`, sockets,
+    // FIFOs, etc.) are dropped from both output arrays — matching the old
+    // behaviour, since neither of the old scans would have emitted them.
+    let filePaths: string[];
+    const directories: string[] = [];
+    try {
+      if (collectDirectories) {
+        const entries = await globby(includePatterns, {
+          ...baseGlobbyOptions,
+          onlyFiles: false,
+          objectMode: true,
+        });
+        filePaths = [];
+        for (const entry of entries) {
+          if (entry.dirent.isFile()) {
+            filePaths.push(entry.path);
+          } else if (entry.dirent.isDirectory()) {
+            directories.push(entry.path);
+          }
+        }
+      } else {
+        filePaths = await globby(includePatterns, {
+          ...baseGlobbyOptions,
+          onlyFiles: true,
+        });
+      }
+    } catch (error: unknown) {
       const code = (error as NodeJS.ErrnoException | { code?: string })?.code;
       if (code === 'EPERM' || code === 'EACCES') {
         throw new PermissionError(
@@ -195,24 +249,16 @@ export const searchFiles = async (
         );
       }
       throw error;
-    });
+    }
 
     const globbyElapsedTime = Date.now() - globbyStartTime;
-    logger.debug(`[globby] Completed in ${globbyElapsedTime}ms, found ${filePaths.length} files`);
+    logger.debug(
+      `[globby] Completed in ${globbyElapsedTime}ms, found ${filePaths.length} files` +
+        (collectDirectories ? ` and ${directories.length} directories` : ''),
+    );
 
     let emptyDirPaths: string[] = [];
-    if (config.output.includeEmptyDirectories) {
-      logger.debug('[empty dirs] Searching for empty directories...');
-      const emptyDirStartTime = Date.now();
-
-      const directories = await globby(includePatterns, {
-        ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
-        onlyDirectories: true,
-      });
-
-      const emptyDirElapsedTime = Date.now() - emptyDirStartTime;
-      logger.debug(`[empty dirs] Found ${directories.length} directories in ${emptyDirElapsedTime}ms`);
-
+    if (collectDirectories) {
       const filterStartTime = Date.now();
       emptyDirPaths = await findEmptyDirectories(rootDir, directories);
       const filterTime = Date.now() - filterStartTime;
@@ -393,6 +439,7 @@ export const getIgnorePatterns = async (rootDir: string, config: RepomixConfigMe
 export const listDirectories = async (rootDir: string, config: RepomixConfigMerged): Promise<string[]> => {
   const { adjustedIgnorePatterns, ignoreFilePatterns } = await prepareIgnoreContext(rootDir, config);
 
+  const globby = await loadGlobby();
   const directories = await globby(['**/*'], {
     ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
     onlyDirectories: true,
@@ -412,6 +459,7 @@ export const listDirectories = async (rootDir: string, config: RepomixConfigMerg
 export const listFiles = async (rootDir: string, config: RepomixConfigMerged): Promise<string[]> => {
   const { adjustedIgnorePatterns, ignoreFilePatterns } = await prepareIgnoreContext(rootDir, config);
 
+  const globby = await loadGlobby();
   const files = await globby(['**/*'], {
     ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
     onlyFiles: true,
